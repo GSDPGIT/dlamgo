@@ -587,54 +587,50 @@ func (s *Server) listUserTunnels(userID int64) ([]UserTunnel, error) {
 }
 
 func (s *Server) listAccessibleTunnels(userID int64, roleID int) ([]Tunnel, error) {
+	var (
+		rows *sql.Rows
+		err  error
+	)
 	if roleID == 0 {
-		rows, err := s.db.Query(`
+		rows, err = s.db.Query(`
 			SELECT t.id, t.name, t.traffic_ratio, t.in_node_id, t.in_ip, t.out_node_id, t.out_ip, t.type, t.protocol, t.flow, t.tcp_listen_addr, t.udp_listen_addr, t.interface_name, t.created_time, t.updated_time, t.status
 			FROM tunnel t
 			WHERE t.status = 1
 			ORDER BY t.id`)
-		if err != nil {
-			return nil, err
-		}
-		defer rows.Close()
-		var items []Tunnel
-		for rows.Next() {
-			item, err := s.scanTunnel(rows)
-			if err != nil {
-				return nil, err
-			}
-			if node, err := s.getNodeByID(item.InNodeID); err == nil {
-				item.InNodePortSta = node.PortSta
-				item.InNodePortEnd = node.PortEnd
-			}
-			items = append(items, item)
-		}
-		return items, rows.Err()
+	} else {
+		rows, err = s.db.Query(`
+			SELECT t.id, t.name, t.traffic_ratio, t.in_node_id, t.in_ip, t.out_node_id, t.out_ip, t.type, t.protocol, t.flow, t.tcp_listen_addr, t.udp_listen_addr, t.interface_name, t.created_time, t.updated_time, t.status
+			FROM tunnel t
+			INNER JOIN user_tunnel ut ON ut.tunnel_id = t.id
+			WHERE ut.user_id = ? AND ut.status = 1 AND t.status = 1
+			ORDER BY t.id`, userID)
 	}
-
-	rows, err := s.db.Query(`
-		SELECT t.id, t.name, t.traffic_ratio, t.in_node_id, t.in_ip, t.out_node_id, t.out_ip, t.type, t.protocol, t.flow, t.tcp_listen_addr, t.udp_listen_addr, t.interface_name, t.created_time, t.updated_time, t.status
-		FROM tunnel t
-		INNER JOIN user_tunnel ut ON ut.tunnel_id = t.id
-		WHERE ut.user_id = ? AND ut.status = 1 AND t.status = 1
-		ORDER BY t.id`, userID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	var items []Tunnel
 	for rows.Next() {
-		item, err := s.scanTunnel(rows)
-		if err != nil {
-			return nil, err
-		}
-		if node, err := s.getNodeByID(item.InNodeID); err == nil {
-			item.InNodePortSta = node.PortSta
-			item.InNodePortEnd = node.PortEnd
+		item, scanErr := s.scanTunnel(rows)
+		if scanErr != nil {
+			_ = rows.Close()
+			return nil, scanErr
 		}
 		items = append(items, item)
 	}
-	return items, rows.Err()
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	// 先显式关闭外层游标释放连接，再补充节点端口段信息，彻底消除游标内嵌查询死锁
+	_ = rows.Close()
+
+	for i := range items {
+		if node, nErr := s.getNodeByID(items[i].InNodeID); nErr == nil {
+			items[i].InNodePortSta = node.PortSta
+			items[i].InNodePortEnd = node.PortEnd
+		}
+	}
+	return items, nil
 }
 
 func (s *Server) getSpeedLimitByID(id int64) (SpeedLimit, error) {

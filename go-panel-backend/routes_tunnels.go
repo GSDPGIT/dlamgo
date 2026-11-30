@@ -26,9 +26,6 @@ func (s *Server) handleTunnelCreate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, errResp(-1, "隧道名称不能为空"))
 		return
 	}
-	if existing, err := s.db.Query(`SELECT id FROM tunnel WHERE name = ?`, req.Name); err == nil {
-		existing.Close()
-	}
 	var dup int
 	_ = s.db.QueryRow(`SELECT COUNT(1) FROM tunnel WHERE name = ?`, req.Name).Scan(&dup)
 	if dup > 0 {

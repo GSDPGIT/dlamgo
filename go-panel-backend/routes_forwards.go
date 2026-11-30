@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -26,6 +27,10 @@ func (s *Server) handleForwardCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.TrimSpace(req.Name) == "" || strings.TrimSpace(req.RemoteAddr) == "" {
 		writeJSON(w, http.StatusOK, errResp(-1, "转发名称和远程地址不能为空"))
+		return
+	}
+	if addrErr := validateForwardRemoteAddr(req.RemoteAddr, claims.RoleID == 0); addrErr != "" {
+		writeJSON(w, http.StatusOK, errResp(-1, addrErr))
 		return
 	}
 	ownerID, _ := strconv.ParseInt(claims.Sub, 10, 64)
@@ -123,6 +128,14 @@ func (s *Server) handleForwardUpdate(w http.ResponseWriter, r *http.Request) {
 	var req ForwardUpdateDTO
 	if err := s.decodeJSON(r, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, errResp(-1, "请求参数错误"))
+		return
+	}
+	if strings.TrimSpace(req.Name) == "" || strings.TrimSpace(req.RemoteAddr) == "" {
+		writeJSON(w, http.StatusOK, errResp(-1, "转发名称和远程地址不能为空"))
+		return
+	}
+	if addrErr := validateForwardRemoteAddr(req.RemoteAddr, claims.RoleID == 0); addrErr != "" {
+		writeJSON(w, http.StatusOK, errResp(-1, addrErr))
 		return
 	}
 	existing, err := s.getForwardByID(req.ID)
@@ -423,12 +436,11 @@ func (s *Server) handleForwardUpdateOrder(w http.ResponseWriter, r *http.Request
 		return
 	}
 	userID, _ := strconv.ParseInt(claims.Sub, 10, 64)
-	tx, err := s.db.Begin()
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, errResp(-2, err.Error()))
-		return
+	type orderUpdate struct {
+		id  int64
+		inx int64
 	}
-	defer func() { _ = tx.Rollback() }()
+	updates := make([]orderUpdate, 0, len(items))
 	for _, item := range items {
 		record, _ := item.(map[string]interface{})
 		id := mapInt64(record["id"])
@@ -442,7 +454,17 @@ func (s *Server) handleForwardUpdateOrder(w http.ResponseWriter, r *http.Request
 			writeJSON(w, http.StatusOK, errResp(-1, "只能更新自己的转发排序"))
 			return
 		}
-		if _, err := tx.Exec(`UPDATE forward SET inx = ?, updated_time = ? WHERE id = ?`, inx, time.Now().UnixMilli(), id); err != nil {
+		updates = append(updates, orderUpdate{id: id, inx: inx})
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, errResp(-2, err.Error()))
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+	now := time.Now().UnixMilli()
+	for _, upd := range updates {
+		if _, err := tx.Exec(`UPDATE forward SET inx = ?, updated_time = ? WHERE id = ?`, upd.inx, now, upd.id); err != nil {
 			writeJSON(w, http.StatusInternalServerError, errResp(-2, err.Error()))
 			return
 		}
@@ -693,4 +715,32 @@ func parseAddressHostPort(address string) (string, int) {
 	}
 	portInt, _ := strconv.Atoi(address[lastColon+1:])
 	return strings.Trim(address[:lastColon], "[]"), portInt
+}
+
+func validateForwardRemoteAddr(raw string, isAdmin bool) string {
+	normalized := normalizeRemoteAddr(raw)
+	addresses := splitAddressList(normalized)
+	if len(addresses) == 0 {
+		return "远程地址格式无效，请使用 host:port 格式"
+	}
+	allowPrivate := isAdmin || strings.EqualFold(strings.TrimSpace(os.Getenv("ALLOW_PRIVATE_FORWARD_TARGET")), "true")
+	for _, addr := range addresses {
+		host, port := parseAddressHostPort(addr)
+		if host == "" || port < 1 || port > 65535 {
+			return fmt.Sprintf("远程地址 %s 格式无效，端口范围需在 1-65535", addr)
+		}
+		if allowPrivate {
+			continue
+		}
+		lowerHost := strings.ToLower(host)
+		if lowerHost == "localhost" || strings.HasSuffix(lowerHost, ".localhost") || strings.HasSuffix(lowerHost, ".local") || strings.HasSuffix(lowerHost, ".internal") {
+			return "普通用户禁止将转发目标指向本机或内网保留域名"
+		}
+		if ip := net.ParseIP(host); ip != nil {
+			if ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsPrivate() || ip.IsMulticast() {
+				return "普通用户禁止将转发目标指向本机回环、元数据或内网私有IP地址"
+			}
+		}
+	}
+	return ""
 }

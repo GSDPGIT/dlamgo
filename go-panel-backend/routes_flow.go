@@ -53,7 +53,9 @@ func (s *Server) handleFlowUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	body, err := s.decodeNodePayload(secret, raw)
 	if err != nil {
-		body = raw
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = w.Write([]byte("ok"))
+		return
 	}
 	var flow FlowDTO
 	if err := json.Unmarshal(body, &flow); err != nil {
@@ -61,20 +63,34 @@ func (s *Server) handleFlowUpload(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("ok"))
 		return
 	}
-	if flow.N == "web_api" {
+	if flow.N == "web_api" || flow.U < 0 || flow.D < 0 || (flow.U == 0 && flow.D == 0) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		_, _ = w.Write([]byte("ok"))
 		return
 	}
 	parts := strings.Split(flow.N, "_")
-	if len(parts) != 3 {
+	if len(parts) != 3 && len(parts) != 4 {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		_, _ = w.Write([]byte("ok"))
 		return
 	}
-	forwardID, _ := strconv.ParseInt(parts[0], 10, 64)
-	userID, _ := strconv.ParseInt(parts[1], 10, 64)
-	userTunnelID, _ := strconv.ParseInt(parts[2], 10, 64)
+	if len(parts) == 4 {
+		proto := strings.ToLower(parts[3])
+		// Entry services use _tcp / _udp; relay exit services use _tls and must not be double-billed.
+		if proto != "tcp" && proto != "udp" {
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			_, _ = w.Write([]byte("ok"))
+			return
+		}
+	}
+	forwardID, errFwd := strconv.ParseInt(parts[0], 10, 64)
+	userID, errUsr := strconv.ParseInt(parts[1], 10, 64)
+	userTunnelID, errUT := strconv.ParseInt(parts[2], 10, 64)
+	if errFwd != nil || errUsr != nil || errUT != nil || forwardID <= 0 || userID <= 0 || userTunnelID < 0 {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = w.Write([]byte("ok"))
+		return
+	}
 
 	forward, err := s.getForwardByID(forwardID)
 	if err != nil || forward.UserID != userID {
@@ -88,7 +104,7 @@ func (s *Server) handleFlowUpload(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("ok"))
 		return
 	}
-	if node.ID != tunnel.InNodeID && node.ID != tunnel.OutNodeID {
+	if node.ID != tunnel.InNodeID {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		_, _ = w.Write([]byte("ok"))
 		return
@@ -100,7 +116,7 @@ func (s *Server) handleFlowUpload(w http.ResponseWriter, r *http.Request) {
 		_, _ = tx.Exec(`UPDATE forward SET in_flow = in_flow + ?, out_flow = out_flow + ?, updated_time = ? WHERE id = ?`, billedD, billedU, time.Now().UnixMilli(), forward.ID)
 		_, _ = tx.Exec(`UPDATE user SET in_flow = in_flow + ?, out_flow = out_flow + ?, updated_time = ? WHERE id = ?`, billedD, billedU, time.Now().UnixMilli(), userID)
 		if userTunnelID > 0 {
-			_, _ = tx.Exec(`UPDATE user_tunnel SET in_flow = in_flow + ?, out_flow = out_flow + ? WHERE id = ?`, billedD, billedU, userTunnelID)
+			_, _ = tx.Exec(`UPDATE user_tunnel SET in_flow = in_flow + ?, out_flow = out_flow + ? WHERE id = ? AND user_id = ?`, billedD, billedU, userTunnelID, userID)
 		}
 		_ = tx.Commit()
 	}
@@ -126,7 +142,10 @@ func (s *Server) extractNodeSecret(r *http.Request) string {
 
 func (s *Server) decodeNodePayload(secret string, raw []byte) ([]byte, error) {
 	var envelope EncryptedEnvelope
-	if err := json.Unmarshal(raw, &envelope); err == nil && envelope.Encrypted && envelope.Data != "" {
+	if err := json.Unmarshal(raw, &envelope); err == nil && envelope.Encrypted {
+		if strings.TrimSpace(envelope.Data) == "" {
+			return nil, io.ErrUnexpectedEOF
+		}
 		return decryptSecretPayload(secret, envelope.Data)
 	}
 	return raw, nil
@@ -215,13 +234,23 @@ func (s *Server) captureHourlyStatistics() error {
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
-	var snapshots []StatisticsFlow
+	var users []User
 	for rows.Next() {
-		user, err := s.scanUser(rows)
-		if err != nil {
-			return err
+		user, scanErr := s.scanUser(rows)
+		if scanErr != nil {
+			_ = rows.Close()
+			return scanErr
 		}
+		users = append(users, user)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+
+	var snapshots []StatisticsFlow
+	for _, user := range users {
 		currentTotal := user.InFlow + user.OutFlow
 		lastRecords, _ := s.listStatisticsForUser(user.ID, 1)
 		increment := currentTotal
@@ -265,12 +294,17 @@ func (s *Server) resetFlowAndExpireAccounts() {
 	if err != nil {
 		return
 	}
-	defer rows.Close()
+	var activeForwards []Forward
 	for rows.Next() {
-		forward, err := s.scanForward(rows)
-		if err != nil {
+		forward, scanErr := s.scanForward(rows)
+		if scanErr != nil {
 			continue
 		}
+		activeForwards = append(activeForwards, forward)
+	}
+	_ = rows.Close()
+
+	for _, forward := range activeForwards {
 		tunnel, err := s.getTunnelByID(forward.TunnelID)
 		if err != nil {
 			continue

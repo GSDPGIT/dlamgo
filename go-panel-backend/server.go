@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -25,14 +26,23 @@ type Server struct {
 	ticketStore  *TicketStore
 }
 
+func buildSQLiteDSN(path string) string {
+	sep := "?"
+	if strings.Contains(path, "?") {
+		sep = "&"
+	}
+	return path + sep + "_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(1)"
+}
+
 func NewServer(cfg Config) (*Server, error) {
-	db, err := sql.Open("sqlite", cfg.DatabasePath)
+	db, err := sql.Open("sqlite", buildSQLiteDSN(cfg.DatabasePath))
 	if err != nil {
 		return nil, err
 	}
-	db.SetMaxOpenConns(1)
-	db.SetMaxIdleConns(1)
-	db.SetConnMaxLifetime(0)
+	// 开启 WAL + busy_timeout 后放开连接池上限，彻底根除单连接池下嵌套查询导致的进程永久死锁
+	db.SetMaxOpenConns(16)
+	db.SetMaxIdleConns(4)
+	db.SetConnMaxLifetime(30 * time.Minute)
 
 	server := &Server{
 		cfg:          cfg,
@@ -57,7 +67,15 @@ func NewServer(cfg Config) (*Server, error) {
 }
 
 func (s *Server) Start() error {
-	return http.ListenAndServe(s.cfg.Addr, s.withMiddleware(s.mux))
+	httpServer := &http.Server{
+		Addr:              s.cfg.Addr,
+		Handler:           s.withMiddleware(s.mux),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	return httpServer.ListenAndServe()
 }
 
 func (s *Server) withMiddleware(next http.Handler) http.Handler {
@@ -81,8 +99,11 @@ func (s *Server) applyCORS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(s.cfg.AllowedOrigins) == 0 {
-		if strings.HasPrefix(origin, "http://localhost") || strings.HasPrefix(origin, "http://127.0.0.1") {
-			w.Header().Set("Access-Control-Allow-Origin", origin)
+		if parsed, err := url.Parse(origin); err == nil {
+			host := strings.ToLower(parsed.Hostname())
+			if host == "localhost" || host == "127.0.0.1" {
+				w.Header().Set("Access-Control-Allow-Origin", origin)
+			}
 		}
 	} else {
 		for _, allowed := range s.cfg.AllowedOrigins {
